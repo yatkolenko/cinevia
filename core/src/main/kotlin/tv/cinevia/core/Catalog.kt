@@ -42,7 +42,7 @@ sealed interface Stream {
 
     data class External(val url: String) : Stream
 
-    data class Demo(val reel: Int) : Stream
+    data class Demo(val reel: Int, val endMs: Long? = null) : Stream
 }
 
 private fun JSONArray?.items() =
@@ -238,5 +238,43 @@ class Addon(address: String, private val web: JsonClient = JsonClient()) : Provi
                 )
             }
             .distinctBy { it.key }
+    }
+}
+
+object Commons : Provider {
+    const val id = "commons-165859879"
+
+    fun title(ru: Boolean) =
+        Title(
+            id,
+            if (ru) "Ночь перед Рождеством" else "The Night Before Christmas",
+            "1951",
+            description = "Wikimedia Commons · 165859879",
+            duration = "47:50",
+        )
+
+    override suspend fun variants(t: Title, episode: Episode?): List<Variant> {
+        require(t.id == id && episode == null)
+        val data =
+            JsonClient()
+                .get(
+                    "https://commons.wikimedia.org/w/api.php?action=query&prop=videoinfo&viprop=url%7Csize%7Cmime%7Cderivatives&format=json&formatversion=2&pageids=165859879"
+                )
+        val media =
+            data
+                .getJSONObject("query")
+                .getJSONArray("pages")
+                .getJSONObject(0)
+                .getJSONArray("videoinfo")
+                .getJSONObject(0)
+        return media.getJSONArray("derivatives").items().mapNotNull { entry ->
+            val url =
+                entry.href("src")?.takeIf { it.startsWith("https://upload.wikimedia.org/") }
+                    ?: return@mapNotNull null
+            val h = entry.optInt("height", 0)
+            if (h == 0) return@mapNotNull null
+            assess("Wikimedia Commons · " + h + "p VP9", stream = Stream.Direct(url))
+                .copy(height = h)
+        }
     }
 }
