@@ -210,7 +210,8 @@ class Swarm(hash: String, private val sources: List<String>) : PieceProvider {
         return resolve()
     }
 
-    internal suspend fun local(seed: InetSocketAddress): TorrentInfo {
+    suspend fun local(seed: InetSocketAddress): TorrentInfo {
+        require(seed.address.isLoopbackAddress)
         peers.add(seed)
         return resolve()
     }
