@@ -24,11 +24,18 @@ private val marker = Regex("""(?i)(?:s(\d{1,3})[. _-]*e|(?<!\d)(\d{1,3})x)(\d{1,
 fun String.matchesEpisode(target: Episode?): Boolean {
     if (target == null) return true
     val tags = marker.findAll(this).toList()
-    return tags.isEmpty() ||
-        tags.any {
-            (it.groupValues[1] + it.groupValues[2]).toInt() == target.season &&
-                it.groupValues[3].toInt() == target.number
-        }
+    if (tags.isEmpty()) {
+        val seasons =
+            Regex("""(?i)(?:\bs|season[ ._-]*|сезон[ ._-]*)(\d{1,3})\b""")
+                .findAll(this)
+                .map { it.groupValues[1].toInt() }
+                .toSet()
+        return seasons.isEmpty() || target.season in seasons
+    }
+    return tags.any {
+        (it.groupValues[1] + it.groupValues[2]).toInt() == target.season &&
+            it.groupValues[3].toInt() == target.number
+    }
 }
 
 data class MediaFile(val index: Int, val path: String, val offset: Long, val size: Long)

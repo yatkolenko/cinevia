@@ -46,7 +46,18 @@ interface Library {
 
     @Upsert suspend fun upsert(s: Saved)
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertIfMissing(s: Saved)
+
+    @Query("UPDATE Saved SET updated=:time WHERE id=:id") suspend fun touch(id: String, time: Long)
+
     @Upsert suspend fun checkpoint(p: Progress)
+
+    @Transaction
+    suspend fun record(row: Saved, mark: Progress) {
+        insertIfMissing(row)
+        touch(row.id, mark.time)
+        checkpoint(mark)
+    }
 
     @Query("SELECT * FROM Progress WHERE key=:key") suspend fun find(key: String): Progress?
 }

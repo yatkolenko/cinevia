@@ -66,6 +66,11 @@ private object TvScroll : BringIntoViewSpec {
 class MainActivity : ComponentActivity() {
     private val vm by viewModels<Cinema>()
 
+    override fun onStop() {
+        vm.background()
+        super.onStop()
+    }
+
     @OptIn(ExperimentalFoundationApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -189,7 +194,15 @@ fun Cover(t: Title, hero: Boolean, modifier: Modifier) {
     val model =
         t.demo?.let { covers[it] }
             ?: if (hero) t.background ?: t.poster else t.poster ?: t.background
-    AsyncImage(model, null, LocalCovers.current, modifier, contentScale = ContentScale.Crop)
+    AsyncImage(
+        model,
+        null,
+        LocalCovers.current,
+        modifier,
+        fallback = painterResource(R.drawable.icon),
+        error = painterResource(R.drawable.icon),
+        contentScale = ContentScale.Crop,
+    )
 }
 
 @Composable

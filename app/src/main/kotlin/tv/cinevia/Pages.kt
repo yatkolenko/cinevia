@@ -142,14 +142,16 @@ fun Cinema.describe(v: Variant): String {
             if (v.conflict) tr("разрешение спорное", "conflicting resolution") else null,
             v.hdr,
             v.codec,
-            when (v.audio) {
-                Audio.RU -> tr("Русский подтверждён", "Russian verified")
-                Audio.HINT ->
-                    if (v.dub) tr("Дубляж RU заявлен", "RU dub claimed")
-                    else tr("Есть метка RU", "RU label")
-                Audio.OTHER -> tr("Выбран другой язык", "Different audio selected")
-                Audio.UNKNOWN -> tr("Язык не проверен", "Audio unverified")
-            },
+            if (v.stream is Stream.Demo) tr("Тестовый звук RU / EN", "Test audio RU / EN")
+            else
+                when (v.audio) {
+                    Audio.RU -> tr("Русский подтверждён", "Russian verified")
+                    Audio.HINT ->
+                        if (v.dub) tr("Дубляж RU заявлен", "RU dub claimed")
+                        else tr("Есть метка RU", "RU label")
+                    Audio.OTHER -> tr("Выбран другой язык", "Different audio selected")
+                    Audio.UNKNOWN -> tr("Язык не проверен", "Audio unverified")
+                },
             v.bytes?.let { "%.1f GiB".format(it / 1073741824.0) },
             v.seeds?.let { tr("Раздают ", "Seeds ") + it },
             when (v.stream) {
@@ -178,6 +180,17 @@ fun Versions(vm: Cinema) =
                     tr("Источник не вернул вариантов", "This source returned no streams"),
                     17,
                     Quiet,
+                )
+            else if (title?.demo != null)
+                Label(
+                    tr(
+                        "В ролике две тональные дорожки с метками RU и EN. Позиция сохраняется для каждого монтажа.",
+                        "Two test tones are labelled RU and EN. Each cut has its own resume point.",
+                    ),
+                    15,
+                    Quiet,
+                    false,
+                    2,
                 )
             else
                 Label(
@@ -228,10 +241,31 @@ fun Versions(vm: Cinema) =
                                             "Локальная анимация. Две тональные дорожки RU и EN.",
                                             "Local animation. Two test tones labelled RU and EN.",
                                         )
+                                    v.conflict ->
+                                        tr(
+                                            "Разрешения в названии и описании не совпадают.",
+                                            "The title and description disagree on resolution.",
+                                        )
+                                    v.audio == Audio.RU && audio == "ru" ->
+                                        tr(
+                                            "При прошлом просмотре плеер выбрал русскую дорожку.",
+                                            "Russian audio was selected on the last play.",
+                                        )
+                                    ability.slow ->
+                                        tr(
+                                            "При слабой сети предпочтительнее файлы до 1080p и 8 ГиБ.",
+                                            "Slow network. Preference for up to 1080p and 8 GiB.",
+                                        )
+                                    v.cut in listOf(Cut.DIRECTOR, Cut.EXTENDED, Cut.TV) &&
+                                        (v.height ?: 0) >= 1080 ->
+                                        tr(
+                                            "Источник указал особый монтаж в Full HD или выше.",
+                                            "The source reports an alternate cut in Full HD or higher.",
+                                        )
                                     else ->
                                         tr(
-                                            "Учтены язык, качество, возможности устройства и сеть.",
-                                            "Based on audio, quality, device support and network.",
+                                            "Заявленные параметры совместимы с устройством.",
+                                            "No known conflict with device capabilities.",
                                         )
                                 },
                                 15,

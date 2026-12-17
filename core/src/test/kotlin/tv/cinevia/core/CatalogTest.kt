@@ -57,6 +57,8 @@ class CatalogTest {
         val e2 = Episode(2, 1)
         val t = Title("tt1234567", "test", "", true, episodes = listOf(Episode(0, 1), e1, e2))
         assertEquals(e1, t.first())
+        assertFalse("Season 2 pack".matchesEpisode(e1))
+        assertTrue("Season 2 pack".matchesEpisode(e2))
         assertEquals(e2, t.next(e1))
         assertNull(t.next(e2))
         assertNotEquals(progressKey(t, e1, Cut.TV), progressKey(t, e1, Cut.EXTENDED))

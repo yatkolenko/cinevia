@@ -230,6 +230,12 @@ class Addon(address: String, private val web: JsonClient = JsonClient()) : Provi
                         .joinToString(" ")
                 if (!label.matchesEpisode(episode)) return@mapNotNull null
                 if (s.str("imdbId")?.let { it != t.id } == true) return@mapNotNull null
+                val ids = Regex("""\btt[0-9]{7,12}\b""").findAll(label).map { it.value }.toSet()
+                if (ids.isNotEmpty() && t.id !in ids) return@mapNotNull null
+                val year = t.year.take(4).toIntOrNull()
+                val reported = s.optInt("year", 0)
+                if (!t.series && year != null && reported > 0 && year != reported)
+                    return@mapNotNull null
                 assess(
                     label,
                     s.str("name").orEmpty(),

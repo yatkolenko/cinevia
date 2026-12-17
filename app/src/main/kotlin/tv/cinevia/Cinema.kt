@@ -1,6 +1,7 @@
 package tv.cinevia
 
 import android.app.Application
+import android.database.sqlite.SQLiteFullException
 import androidx.compose.runtime.*
 import androidx.core.net.toUri
 import androidx.datastore.preferences.core.*
@@ -8,6 +9,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import tv.cinevia.core.*
 
@@ -31,6 +33,7 @@ class Cinema(app: Application) : AndroidViewModel(app) {
     private val db = Room.databaseBuilder(app, CinemaDb::class.java, "library.db").build()
     val library = db.library()
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val writes = Channel<Pair<Saved, Progress>>(Channel.UNLIMITED)
     var prefs by mutableStateOf(emptyPreferences())
     val ru
         get() = get("ui") != "en"
@@ -94,6 +97,25 @@ class Cinema(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        io.launch {
+            try {
+                for ((row, mark) in writes) {
+                    try {
+                        library.record(row, mark)
+                    } catch (_: SQLiteFullException) {
+                        withContext(Dispatchers.Main) {
+                            warning =
+                                tr(
+                                    "Недостаточно места для истории",
+                                    "Insufficient space to save progress",
+                                )
+                        }
+                    }
+                }
+            } finally {
+                db.close()
+            }
+        }
         viewModelScope.launch { library.all().collect { saved = it } }
         viewModelScope.launch { library.progress().collect { history = it } }
         viewModelScope.launch {
@@ -169,7 +191,7 @@ class Cinema(app: Application) : AndroidViewModel(app) {
         }
         set("others", sources.filter { it != base }.take(5).joinToString("\n"))
         set("source", base)
-        focus = "play"
+        focus = if (root == Page.SEARCH) "query" else "play"
         set("online", "1")
         warning = ""
         variants = emptyList()
@@ -212,6 +234,7 @@ class Cinema(app: Application) : AndroidViewModel(app) {
         pending =
             viewModelScope.launch {
                 try {
+                    yield()
                     val full =
                         when {
                             t.demo != null -> t
@@ -224,7 +247,8 @@ class Cinema(app: Application) : AndroidViewModel(app) {
                         full.episodes.find {
                             it.season == recent?.season && it.number == recent.number
                         } ?: full.first()
-                    if (start || choose) versions(!choose) else page = Page.DETAIL
+                    page = Page.DETAIL
+                    if (start || choose) versions(!choose)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -233,7 +257,7 @@ class Cinema(app: Application) : AndroidViewModel(app) {
             }
     }
 
-    fun versions(auto: Boolean) {
+    fun versions(auto: Boolean, prior: Cut? = null) {
         val t = title ?: return
         returnTo = Page.DETAIL
         selected = null
@@ -257,17 +281,24 @@ class Cinema(app: Application) : AndroidViewModel(app) {
                             t.id == Commons.id -> Commons
                             else -> Addon(address)
                         }
-                    val options =
-                        provider.variants(t, episode).map { v ->
-                            val verified = history.firstOrNull { it.variant == v.key }?.language
-                            if (verified == null) v
-                            else
-                                v.copy(
-                                    audio =
-                                        if (language(verified) == "ru") Audio.RU else Audio.OTHER
-                                )
+                    val ep = episode
+                    val known = history.associateBy { it.variant }
+                    val sorted =
+                        withContext(Dispatchers.Default) {
+                            val options =
+                                provider.variants(t, ep).map { v ->
+                                    val verified = known[v.key]?.language
+                                    if (verified == null) v
+                                    else
+                                        v.copy(
+                                            audio =
+                                                if (language(verified) == "ru") Audio.RU
+                                                else Audio.OTHER
+                                        )
+                                }
+                            options.rank(ability, audio == "ru", pinned)
                         }
-                    variants = options.rank(ability, audio == "ru", pinned)
+                    variants = sorted
                     val recent =
                         history.firstOrNull {
                             it.titleId == t.id &&
@@ -282,7 +313,9 @@ class Cinema(app: Application) : AndroidViewModel(app) {
                                 !it.conflict
                         }
                     val manualMissing = pinned.isNotBlank() && best?.key != pinned
-                    val cutChanged = recent != null && best?.cut?.name != recent.cut
+                    val cutChanged =
+                        (recent != null && best?.cut?.name != recent.cut) ||
+                            (prior != null && best?.cut != prior)
                     if (auto && best != null && !cutChanged && !manualMissing) choose(best, false)
                     else {
                         if (cutChanged || manualMissing)
@@ -334,7 +367,10 @@ class Cinema(app: Application) : AndroidViewModel(app) {
             viewModelScope.launch {
                 try {
                     val info = conn.open()
-                    files = info.choices(s.index, episode)
+                    files = withContext(Dispatchers.Default) { info.choices(s.index, episode) }
+                    val savedFile = get("file_" + current + "_" + v.key).toIntOrNull()
+                    if (savedFile != null && s.index == null && files.any { it.index == savedFile })
+                        files = files.filter { it.index == savedFile }
                     window = PieceWindow(info, conn)
                     when (files.size) {
                         0 ->
@@ -356,6 +392,7 @@ class Cinema(app: Application) : AndroidViewModel(app) {
     }
 
     fun file(f: MediaFile) {
+        if (files.size > 1) set("file_" + current + "_" + selected!!.key, f.index.toString())
         play = Playback(title!!, episode, selected!!, window!!, f)
         page = Page.PLAYER
     }
@@ -365,10 +402,15 @@ class Cinema(app: Application) : AndroidViewModel(app) {
         choose(selected!!, false)
     }
 
+    fun background() {
+        if (page in setOf(Page.FILES, Page.WAIT, Page.CONSENT)) back()
+    }
+
     fun next(e: Episode) {
+        val prior = play?.choice?.cut
         stop()
         episode = e
-        versions(true)
+        versions(true, prior)
     }
 
     fun save(p: Playback, position: Long, duration: Long, lang: String?, studio: String?) {
@@ -388,10 +430,7 @@ class Cinema(app: Application) : AndroidViewModel(app) {
                 System.currentTimeMillis(),
             )
         val row = p.title.saved(favorite(p.title))
-        io.launch {
-            library.upsert(row)
-            library.checkpoint(mark)
-        }
+        writes.trySend(row to mark)
     }
 
     private fun stop() {
@@ -449,6 +488,6 @@ class Cinema(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         stop()
-        io.launch { db.close() }
+        writes.close()
     }
 }
