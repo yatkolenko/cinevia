@@ -1,6 +1,6 @@
 # Credits and licensing
 
-The cinevia source and original demo media are by Dmytro Yatkolenko. No open-source license has been selected for the project. Third-party components retain their own licenses.
+The cinevia source and original demo media are by Dmytro Yatkolenko. The [personal use license](LICENSE) covers this original work. Third-party components retain their own licenses.
 
 * [Kotlin and coroutines](https://github.com/Kotlin/kotlinx.coroutines/blob/master/LICENSE.txt), [AndroidX](https://github.com/androidx/androidx/blob/androidx-main/LICENSE.txt), [Media3](https://github.com/androidx/media/blob/release/LICENSE), [Material icons](https://github.com/google/material-design-icons/blob/master/LICENSE), [Coil](https://github.com/coil-kt/coil/blob/main/LICENSE.txt), [OkHttp and MockWebServer](https://github.com/square/okhttp/blob/master/LICENSE.txt), and the [Gradle Wrapper](https://github.com/gradle/gradle/blob/master/LICENSE) use Apache License 2.0. Gradle wrapper scripts retain upstream notices.
 * [Okio](https://github.com/square/okio) is Apache-2.0. [JUnit 4](https://github.com/junit-team/junit4) is EPL-1.0. The JVM test classpath uses [JSON-java](https://github.com/stleary/JSON-java). Android provides org.json at runtime.
