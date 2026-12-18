@@ -2,6 +2,7 @@
 
 package tv.cinevia
 
+import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
@@ -34,16 +35,66 @@ private data class Track(val group: Tracks.Group, val index: Int) {
     val selected
         get() = group.isTrackSelected(index)
 
+    val tier
+        get() = videoTier(format.width, format.height)
+
     val title
         get() =
-            listOfNotNull(
-                    format.label,
-                    language(format.language)?.takeUnless { it == "und" }?.uppercase(),
-                    format.height.takeIf { it > 0 }?.let { it.toString() + "p" },
-                    format.sampleMimeType?.substringAfter('/'),
-                    format.channelCount.takeIf { it > 0 }?.let { it.toString() + " ch" },
-                )
-                .joinToString(" · ")
+            with(format) {
+                if (group.type == C.TRACK_TYPE_VIDEO) {
+                    val hdr =
+                        when {
+                            sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION -> "Dolby Vision"
+                            colorInfo?.colorTransfer == C.COLOR_TRANSFER_ST2084 -> "HDR"
+                            colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG -> "HLG"
+                            else -> null
+                        }
+                    listOfNotNull(
+                            qualityName(tier).ifBlank { null },
+                            if (width > 0 && height > 0) "$width × $height" else null,
+                            hdr,
+                        )
+                        .joinToString(" · ")
+                        .ifBlank { "Video" }
+                } else {
+                    val voice =
+                        label?.takeIf {
+                            it.length in 1..45 &&
+                                !it.contains(".mkv", true) &&
+                                it.count { c -> c == '.' } < 4
+                        }
+                    val codec =
+                        when (sampleMimeType) {
+                            MimeTypes.AUDIO_AC3 -> "AC-3"
+                            MimeTypes.AUDIO_E_AC3,
+                            MimeTypes.AUDIO_E_AC3_JOC -> "E-AC-3"
+                            MimeTypes.AUDIO_AAC -> "AAC"
+                            MimeTypes.AUDIO_DTS,
+                            MimeTypes.AUDIO_DTS_HD -> "DTS"
+                            else ->
+                                sampleMimeType?.substringAfter('/')?.uppercase()?.takeIf {
+                                    it.length <= 10
+                                }
+                        }
+                    listOfNotNull(
+                            voice,
+                            tv.cinevia.core
+                                .language(language)
+                                ?.takeUnless { it == "und" }
+                                ?.uppercase(),
+                            codec,
+                            when (channelCount) {
+                                1 -> "1.0"
+                                2 -> "2.0"
+                                6 -> "5.1"
+                                8 -> "7.1"
+                                else -> null
+                            },
+                        )
+                        .joinToString(" · ")
+                        .ifBlank { "#${index+1}" }
+                }
+            }
 }
 
 @Composable
@@ -52,12 +103,42 @@ fun Watch(vm: Cinema, p: Playback) =
         val context = LocalContext.current
         val owner = LocalLifecycleOwner.current
         val voiceKey = "voice_" + p.title.id
-        val preferred = remember { get("lang_" + p.title.id).ifBlank { audio } }
-        val player = remember(p) { newPlayer(context, p, preferred) }
+        val preferred =
+            remember(p) {
+                if (
+                    p.voice != null &&
+                        p.voice != Voice.ORIGINAL &&
+                        p.choice.audio in setOf(Audio.HINT, Audio.RU)
+                )
+                    "ru"
+                else get("lang_" + p.title.id).ifBlank { audio }
+            }
+        val useStereo = remember(p) { stereo }
+        val player = remember(p) { newPlayer(context, p, preferred, useStereo) }
+        val rate =
+            remember(player) { DownloadRate(SystemClock.elapsedRealtime(), p.downloadedBytes) }
+        var bytesPerSecond by remember(player) { mutableLongStateOf(0) }
+        var preview by remember { mutableStateOf<Long?>(null) }
+        var buffer by remember(player) { mutableStateOf(BufferProgress()) }
+        var paused by remember(player) { mutableStateOf(false) }
+        var fill by remember(player) { mutableStateOf(Prefetch.STOPPED) }
+        fun stopFill() {
+            p.window?.stopPrefetch()
+            fill = Prefetch.STOPPED
+        }
+        var seeking by remember { mutableStateOf(false) }
+        var seekable by remember { mutableStateOf(false) }
+        var appVolume by remember { mutableIntStateOf(100) }
+        var currentVoice by remember(p) { mutableStateOf(p.voice) }
+        val otherQualities =
+            remember(p, variants, currentVoice) {
+                variants.qualityChoices(p.choice, ability, currentVoice)
+            }
         val request = remember { FocusRequester() }
         var menu by remember { mutableStateOf(false) }
         var mode by remember { mutableIntStateOf(0) }
         var video by remember { mutableStateOf(false) }
+        var preparingSeconds by remember { mutableIntStateOf(0) }
         var duration by remember { mutableLongStateOf(0) }
         var position by remember { mutableLongStateOf(0) }
         var playing by remember { mutableStateOf(false) }
@@ -68,7 +149,8 @@ fun Watch(vm: Cinema, p: Playback) =
         var tick by remember { mutableIntStateOf(0) }
         var hud by remember { mutableIntStateOf(0) }
         var showTime by remember { mutableStateOf(false) }
-        val nextEpisode = p.title.next(p.episode)
+        val nextEpisode = remember(p) { p.title.next(p.episode) }
+        val previousEpisode = remember(p) { p.title.previous(p.episode) }
         fun saveNow() {
             if (!video || duration <= 0) return
             val track = player.audioFormat
@@ -78,6 +160,7 @@ fun Watch(vm: Cinema, p: Playback) =
                 duration,
                 track?.language,
                 track?.label,
+                completed = ended,
             )
         }
         fun togglePlayback() {
@@ -89,26 +172,39 @@ fun Watch(vm: Cinema, p: Playback) =
             if (player.playWhenReady) player.pause() else player.play()
         }
         fun hide() {
+            preview = null
+            seeking = false
             menu = false
             mode = 0
             request.requestFocus()
         }
         BackHandler(enabled = menu || countdown >= 0) {
-            if (countdown >= 0) countdown = -1 else if (mode != 0) mode = 0 else hide()
+            when {
+                preview != null -> preview = null
+                countdown >= 0 -> countdown = -1
+                mode != 0 -> mode = 0
+                else -> hide()
+            }
         }
         DisposableEffect(player) {
             val listener =
                 object : Player.Listener {
                     var prepared = false
                     var studioApplied = false
+                    var checkedVoice = false
 
                     override fun onRenderedFirstFrame() {
                         video = true
+                        rendered(p)
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
                         if (play === p)
-                            fail(tr("Ошибка плеера · ", "Playback failed · ") + error.errorCodeName)
+                            playbackFailed(
+                                p,
+                                video,
+                                tr("Ошибка плеера · ", "Playback failed · ") + error.errorCodeName,
+                            )
                     }
 
                     override fun onTracksChanged(tracks: Tracks) {
@@ -118,12 +214,28 @@ fun Watch(vm: Cinema, p: Playback) =
                                     .filter { g.isTrackSupported(it) }
                                     .map { Track(g, it) }
                             }
-                        val item =
-                            options.find {
+                        val tracksForLanguage =
+                            options.filter {
                                 it.group.type == C.TRACK_TYPE_AUDIO &&
-                                    language(it.format.language) == preferred &&
-                                    it.format.label == get(voiceKey) &&
-                                    get(voiceKey).isNotBlank()
+                                    language(it.format.language) == preferred
+                            }
+                        val item =
+                            when (val voice = p.voice) {
+                                null ->
+                                    tracksForLanguage.find {
+                                        it.format.label == get(voiceKey) &&
+                                            get(voiceKey).isNotBlank()
+                                    }
+                                Voice.ORIGINAL ->
+                                    options.find {
+                                        it.group.type == C.TRACK_TYPE_AUDIO &&
+                                            voice in voiceTags(it.format.label.orEmpty())
+                                    }
+
+                                else ->
+                                    tracksForLanguage.firstOrNull {
+                                        voice in voiceTags(it.format.label.orEmpty())
+                                    }
                             }
                         if (!studioApplied && item != null) {
                             studioApplied = true
@@ -139,7 +251,19 @@ fun Watch(vm: Cinema, p: Playback) =
                                     .build()
                         }
                         val a = options.find { it.group.type == C.TRACK_TYPE_AUDIO && it.selected }
-                        if (a != null && language(a.format.language) != preferred) {
+                        if (a != null && p.voice != null && !checkedVoice) {
+                            checkedVoice = true
+                            if (item == null)
+                                notice =
+                                    tr(
+                                        "Не удалось подтвердить озвучку. Выбор дорожки — ОК → Звук.",
+                                        "Audio label unconfirmed. Select a track with OK → Audio.",
+                                    )
+                        } else if (
+                            a != null &&
+                                p.voice != Voice.ORIGINAL &&
+                                language(a.format.language) != preferred
+                        ) {
                             notice =
                                 tr("Запрошен ", "Requested ") +
                                     preferred.uppercase() +
@@ -153,17 +277,20 @@ fun Watch(vm: Cinema, p: Playback) =
                     }
 
                     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                        if (!playWhenReady) saveNow()
+                        paused = !playWhenReady
+                        if (paused) saveNow()
                     }
 
                     override fun onPlaybackStateChanged(state: Int) {
                         if (state == Player.STATE_READY) {
                             duration = player.duration.coerceAtLeast(0)
+                            seekable = player.isCurrentMediaItemSeekable
                             if (!prepared) {
                                 prepared = true
                                 val prior = history.firstOrNull { it.key == p.key }
-                                if (prior != null && prior.position > 0) {
-                                    val resume = resumeAt(prior.position, prior.duration, duration)
+                                val point = p.resume ?: prior?.let { it.position to it.duration }
+                                if (point != null && point.first > 0 && seekable) {
+                                    val resume = resumeAt(point.first, point.second, duration)
                                     if (resume > 0) player.seekTo(resume)
                                     else
                                         notice =
@@ -185,7 +312,10 @@ fun Watch(vm: Cinema, p: Playback) =
                     }
                 }
             val observer = LifecycleEventObserver { _, event ->
-                if (event == Lifecycle.Event.ON_PAUSE) player.pause()
+                if (event == Lifecycle.Event.ON_PAUSE) {
+                    stopFill()
+                    player.pause()
+                }
                 if (event == Lifecycle.Event.ON_STOP && play === p) {
                     saveNow()
                     back()
@@ -195,10 +325,26 @@ fun Watch(vm: Cinema, p: Playback) =
             player.addListener(listener)
             player.prepare()
             onDispose {
+                stopFill()
                 saveNow()
                 owner.lifecycle.removeObserver(observer)
                 player.removeListener(listener)
                 player.release()
+            }
+        }
+        LaunchedEffect(player, owner) {
+            p.fillAhead(
+                context,
+                eligible = {
+                    video &&
+                        !ended &&
+                        (!player.isLoading || p.window?.canPrefetchWhileLoading == true) &&
+                        player.playbackState == Player.STATE_READY &&
+                        play === p &&
+                        owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                },
+            ) {
+                fill = it
             }
         }
         LaunchedEffect(player) {
@@ -206,11 +352,23 @@ fun Watch(vm: Cinema, p: Playback) =
             var cycles = 0
             while (true) {
                 delay(250)
-                position = player.currentPosition
+                if (menu || showTime || !playing) {
+                    position = player.currentPosition
+                    buffer = p.bufferProgress(player, duration)
+                    seekable = player.isCurrentMediaItemSeekable
+                }
                 cycles++
+                if (cycles % 2 == 0)
+                    bytesPerSecond =
+                        rate.bytesPerSecond(SystemClock.elapsedRealtime(), p.downloadedBytes)
+                if (!video && cycles % 4 == 0) preparingSeconds = cycles / 4
                 if (cycles % 16 == 0 && playing) saveNow()
                 if (cycles == 120 && !video) {
-                    fail(tr("Нет первого кадра за 30 секунд", "No first frame in 30 seconds"))
+                    playbackFailed(
+                        p,
+                        false,
+                        tr("Нет первого кадра за 30 секунд", "No first frame in 30 seconds"),
+                    )
                     break
                 }
             }
@@ -221,8 +379,8 @@ fun Watch(vm: Cinema, p: Playback) =
                 countdown--
             } else if (countdown == 0 && nextEpisode != null) next(nextEpisode)
         }
-        LaunchedEffect(tick, menu, mode, playing) {
-            if (menu && playing && mode == 0) {
+        LaunchedEffect(tick, menu, mode, playing, seeking, preview != null) {
+            if (menu && playing && mode == 0 && !seeking && preview == null) {
                 delay(6500)
                 hide()
             }
@@ -240,14 +398,30 @@ fun Watch(vm: Cinema, p: Playback) =
                 showTime = false
             }
         }
-        fun seek(sign: Int, repeat: Int) {
-            val step = if (repeat > 12) 60000L else if (repeat > 4) 20000L else 5000L
-            if (duration > 0) {
-                val target = (player.currentPosition + sign * step).coerceIn(0, duration - 1)
+        fun commitSeek(time: Long) {
+            preview = null
+            if (duration <= 0 || !player.isCurrentMediaItemSeekable) return
+            val target = time.coerceIn(0, duration - 1)
+            if (target < player.currentPosition || target > player.bufferedPosition) {
                 p.window?.interrupt()
-                player.seekTo(target)
-                position = target
-                hud++
+                fill = Prefetch.STOPPED
+            }
+            buffer = BufferProgress(target)
+            countdown = -1
+            ended = false
+            player.seekTo(target)
+            position = target
+            hud++
+        }
+        fun seek(sign: Int, repeat: Int) {
+            if (duration <= 0 || !player.isCurrentMediaItemSeekable) return
+            commitSeek(player.currentPosition + sign * seekDistance(repeat, duration))
+        }
+        LaunchedEffect(preview, menu) {
+            val time = preview
+            if (!menu && time != null) {
+                delay(240)
+                commitSeek(time)
             }
         }
         Box(
@@ -273,11 +447,15 @@ fun Watch(vm: Cinema, p: Playback) =
                         KeyEvent.KEYCODE_DPAD_LEFT,
                         KeyEvent.KEYCODE_DPAD_RIGHT ->
                             if (!menu) {
-                                if (down)
-                                    seek(
-                                        if (ev.keyCode == KeyEvent.KEYCODE_DPAD_LEFT) -1 else 1,
-                                        ev.repeatCount,
-                                    )
+                                if (down && duration > 0 && player.isCurrentMediaItemSeekable) {
+                                    val sign =
+                                        if (ev.keyCode == KeyEvent.KEYCODE_DPAD_LEFT) -1 else 1
+                                    preview =
+                                        ((preview ?: player.currentPosition) +
+                                                sign * seekDistance(ev.repeatCount, duration))
+                                            .coerceIn(0L, duration - 1)
+                                    hud++
+                                }
                                 true
                             } else false
                         KeyEvent.KEYCODE_DPAD_CENTER,
@@ -285,7 +463,12 @@ fun Watch(vm: Cinema, p: Playback) =
                         KeyEvent.KEYCODE_DPAD_UP,
                         KeyEvent.KEYCODE_DPAD_DOWN ->
                             if (!menu) {
-                                if (!down) menu = true
+                                if (!down) {
+                                    preview?.let { time -> commitSeek(time) }
+                                    position = player.currentPosition
+                                    buffer = p.bufferProgress(player, duration)
+                                    menu = true
+                                }
                                 true
                             } else false
                         else -> false
@@ -298,6 +481,13 @@ fun Watch(vm: Cinema, p: Playback) =
                     PlayerView(it).apply {
                         useController = false
                         isFocusable = false
+                        setOnClickListener {
+                            if (menu) hide()
+                            else {
+                                position = player.currentPosition
+                                menu = true
+                            }
+                        }
                         this.player = player
                     }
                 },
@@ -305,7 +495,12 @@ fun Watch(vm: Cinema, p: Playback) =
             )
             if (!video)
                 Label(
-                    tr("Подготовка видео…", "Preparing video…"),
+                    (if (p.window != null)
+                        tr("Получаем видео от участников P2P", "Buffering from P2P peers")
+                    else tr("Загружаем видео", "Buffering video")) +
+                        "  ·  " +
+                        preparingSeconds +
+                        tr(" с", " s"),
                     19,
                     White,
                     true,
@@ -331,33 +526,64 @@ fun Watch(vm: Cinema, p: Playback) =
                         .padding(start = 44.dp, end = 44.dp, bottom = 28.dp, top = 46.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Label(p.title.name + "   " + p.episode?.code.orEmpty(), 22, White, true)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Label(
+                            p.title.name,
+                            22,
+                            White,
+                            true,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        p.episode?.let { Label("   ·   " + it.label(ru), 18, White, true) }
+                    }
                     val details =
-                        options
-                            .filter {
-                                it.selected &&
-                                    it.group.type in listOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO)
-                            }
-                            .joinToString("   /   ") { it.title }
-                    Label(tr("Плеер  ·  ", "Player  ·  ") + details, 15, Quiet)
+                        remember(options, useStereo) {
+                            val videoTrack =
+                                options.firstOrNull {
+                                    it.selected && it.group.type == C.TRACK_TYPE_VIDEO
+                                }
+                            val sound =
+                                options.firstOrNull {
+                                    it.selected && it.group.type == C.TRACK_TYPE_AUDIO
+                                }
+                            listOfNotNull(
+                                    videoTrack?.title,
+                                    sound?.title,
+                                    if (sound != null && useStereo) "PCM 2.0" else null,
+                                )
+                                .joinToString("   /   ")
+                        }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Label(clock(position), 15)
-                        Box(Modifier.weight(1f).height(5.dp).background(Panel)) {
-                            Box(
-                                Modifier.fillMaxHeight()
-                                    .fillMaxWidth(
-                                        if (duration > 0)
-                                            (position.toFloat() / duration).coerceIn(0f, 1f)
-                                        else 0f
-                                    )
-                                    .background(Grass)
+                        Label(details, 15, Quiet, modifier = Modifier.weight(1f))
+                        if (duration > 0 && !ended)
+                            Label(
+                                bufferLabel(
+                                    buffer,
+                                    position,
+                                    if (paused) fill else Prefetch.STOPPED,
+                                    remember(bytesPerSecond, ru) {
+                                        downloadLabel(bytesPerSecond, ru)
+                                    },
+                                ),
+                                15,
+                                White,
+                                true,
                             )
-                        }
-                        Label(clock(duration), 15)
                     }
+                    Timeline(
+                        position,
+                        buffer.until,
+                        duration,
+                        seekable && duration > 0 && mode == 0,
+                        ru,
+                        preview,
+                        { preview = it },
+                        { commitSeek(it) },
+                        { seeking = it },
+                    )
                     if (menu)
                         key(mode, countdown >= 0) {
                             Row(
@@ -379,8 +605,10 @@ fun Watch(vm: Cinema, p: Playback) =
                                     ) {
                                         togglePlayback()
                                     }
-                                    Action("− 10 " + tr("с", "s")) { seek(-2, 0) }
-                                    Action("+ 10 " + tr("с", "s")) { seek(2, 0) }
+                                    if (seekable) {
+                                        Action("− 10 " + tr("с", "s")) { seek(-2, 0) }
+                                        Action("+ 10 " + tr("с", "s")) { seek(2, 0) }
+                                    }
                                     for ((type, label) in
                                         listOf(
                                             C.TRACK_TYPE_AUDIO to tr("Звук", "Audio"),
@@ -390,53 +618,131 @@ fun Watch(vm: Cinema, p: Playback) =
                                         if (options.any { it.group.type == type })
                                             Action(label) { mode = type }
                                     }
+                                    if (previousEpisode != null)
+                                        Action(
+                                            previousEpisode.jumpLabel(
+                                                p.episode,
+                                                ru,
+                                                previous = true,
+                                            )
+                                        ) {
+                                            next(previousEpisode)
+                                        }
                                     if (nextEpisode != null)
-                                        Action(nextEpisode.code) { next(nextEpisode) }
+                                        Action(
+                                            nextEpisode.jumpLabel(p.episode, ru, previous = false)
+                                        ) {
+                                            next(nextEpisode)
+                                        }
                                 } else {
                                     val builder =
                                         player.trackSelectionParameters
                                             .buildUpon()
                                             .clearOverridesOfType(mode)
-                                    Action(
-                                        if (mode == C.TRACK_TYPE_TEXT) tr("Выкл.", "Off")
-                                        else tr("Авто", "Auto"),
-                                        first = true,
-                                    ) {
-                                        player.trackSelectionParameters =
-                                            builder
-                                                .setTrackTypeDisabled(
-                                                    mode,
-                                                    mode == C.TRACK_TYPE_TEXT,
-                                                )
-                                                .build()
-                                        mode = 0
+                                    val tracks = options.filter { it.group.type == mode }
+                                    if (mode == C.TRACK_TYPE_AUDIO) {
+                                        Action("− 10%") {
+                                            appVolume = (appVolume - 10).coerceAtLeast(0)
+                                            player.volume = appVolume / 100f
+                                        }
+                                        Label(
+                                            tr("Громкость", "Volume") + "  $appVolume%",
+                                            15,
+                                            White,
+                                            modifier = Modifier.align(Alignment.CenterVertically),
+                                        )
+                                        Action("+ 10%") {
+                                            appVolume = (appVolume + 10).coerceAtMost(100)
+                                            player.volume = appVolume / 100f
+                                        }
                                     }
-                                    for (track in options.filter { it.group.type == mode }) {
-                                        Action(track.title, selected = track.selected) {
-                                            if (mode == C.TRACK_TYPE_AUDIO) {
-                                                set(voiceKey, track.format.label.orEmpty())
-                                                set(
-                                                    "lang_" + p.title.id,
-                                                    language(track.format.language).orEmpty(),
-                                                )
-                                            }
+                                    if (mode == C.TRACK_TYPE_VIDEO && tracks.size == 1) {
+                                        val active = tracks.first()
+                                        Action(
+                                            tr("Сейчас  ·  ", "Current  ·  ") + active.title,
+                                            first = true,
+                                            selected = true,
+                                        ) {
+                                            mode = 0
+                                        }
+                                        for ((height, option) in otherQualities) {
+                                            if (height != active.tier)
+                                                Action(qualityName(height)) {
+                                                    saveNow()
+                                                    changeQuality(
+                                                        p,
+                                                        option,
+                                                        player.currentPosition,
+                                                        duration,
+                                                        currentVoice,
+                                                    )
+                                                }
+                                        }
+                                        if (otherQualities.keys.none { it != active.tier }) {
+                                            Label(
+                                                tr(
+                                                    "Доступно одно качество",
+                                                    "Only one resolution available",
+                                                ),
+                                                15,
+                                                Quiet,
+                                                modifier =
+                                                    Modifier.align(Alignment.CenterVertically),
+                                            )
+                                        }
+                                    } else {
+                                        Action(
+                                            if (mode == C.TRACK_TYPE_TEXT) tr("Выкл.", "Off")
+                                            else tr("Авто", "Auto"),
+                                            first = true,
+                                        ) {
                                             player.trackSelectionParameters =
                                                 builder
-                                                    .setTrackTypeDisabled(mode, false)
-                                                    .setOverrideForType(
-                                                        TrackSelectionOverride(
-                                                            track.group.mediaTrackGroup,
-                                                            track.index,
-                                                        )
+                                                    .setTrackTypeDisabled(
+                                                        mode,
+                                                        mode == C.TRACK_TYPE_TEXT,
                                                     )
                                                     .build()
                                             mode = 0
+                                        }
+                                        for (track in tracks) {
+                                            Action(track.title, selected = track.selected) {
+                                                if (mode == C.TRACK_TYPE_AUDIO) {
+                                                    currentVoice =
+                                                        voiceTags(track.format.label.orEmpty())
+                                                            .singleOrNull()
+                                                    set(voiceKey, track.format.label.orEmpty())
+                                                    set(
+                                                        "lang_" + p.title.id,
+                                                        language(track.format.language).orEmpty(),
+                                                    )
+                                                }
+                                                player.trackSelectionParameters =
+                                                    builder
+                                                        .setTrackTypeDisabled(mode, false)
+                                                        .setOverrideForType(
+                                                            TrackSelectionOverride(
+                                                                track.group.mediaTrackGroup,
+                                                                track.index,
+                                                            )
+                                                        )
+                                                        .build()
+                                                mode = 0
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                 }
+            }
+            if (
+                paused &&
+                    !ended &&
+                    fill != Prefetch.STOPPED &&
+                    (fill == Prefetch.ADDED || (p.window?.ahead?.bytes ?: 0) > 0)
+            ) {
+                PauseScreen(tick)
             }
         }
     }

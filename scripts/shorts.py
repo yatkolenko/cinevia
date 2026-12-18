@@ -8,9 +8,9 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import imageio_ffmpeg
 
-root = Path("app/src/main/res")
-art = root / "drawable-nodpi"
-art.mkdir(exist_ok=True)
+root = Path("app/src/androidTest/assets/fixtures")
+art = root
+art.mkdir(parents=True, exist_ok=True)
 ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
 w, h = 1280, 720
 palettes = [
@@ -115,7 +115,7 @@ def movie(i):
     cmd=[ffmpeg,"-loglevel","error","-y","-f","rawvideo","-pix_fmt","rgb24","-s","1280x720","-r","20","-i","-"]+sound+[
         "-map","0:v","-map","1:a","-map","2:a","-metadata:s:a:0","language=rus","-metadata:s:a:1","language=eng",
         "-t",str(dur),"-c:v","libx264","-threads","3","-crf","23","-preset","veryfast","-pix_fmt","yuv420p","-g","40",
-        "-c:a","aac","-b:a","48k","-movflags","+faststart",str(root/"raw"/f"orbit{i}.mp4")]
+        "-c:a","aac","-b:a","48k","-movflags","+faststart",str(root/f"orbit{i}.mp4")]
     proc=subprocess.Popen(cmd,stdin=subprocess.PIPE)
     for frame in range(20*dur):
         im=bg.copy()
@@ -135,6 +135,22 @@ def movie(i):
         proc.stdin.write(im.tobytes())
     proc.stdin.close()
     assert proc.wait()==0
+
+def audio_fixtures():
+    # The 5.1 sample is silent outside the center channel, where dialogue is usually mixed.
+    cases = [
+        ("sine=frequency=480:sample_rate=48000:duration=2", ["-ac", "2"], "ac3", "128k", "stereo.ac3"),
+        ("aevalsrc=0|0|0.08*sin(2*PI*440*t)|0|0|0:s=48000:d=2:c=5.1", [], "eac3", "256k", "center.eac3"),
+    ]
+    for source, channels, codec, rate, output in cases:
+        subprocess.run(
+            [ffmpeg, "-loglevel", "error", "-y", "-f", "lavfi", "-i", source,
+             *channels, "-c:a", codec, "-b:a", rate, str(root / output)],
+            check=True,
+        )
+
+
 if __name__=="__main__":
+    audio_fixtures()
     for i in range(len(palettes)):
         movie(i)

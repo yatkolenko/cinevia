@@ -18,6 +18,27 @@ enum class Audio {
     OTHER,
 }
 
+enum class Voice {
+    DUB,
+    MULTI,
+    DUO,
+    SOLO,
+    ORIGINAL,
+}
+
+// These are labels from the source. Only Media3 knows which tracks actually exist.
+fun voiceTags(label: String): Set<Voice> {
+    val text = label.lowercase().replace(fixed("""[._-]+"""), " ")
+    fun has(pattern: String) = fixed(pattern).containsMatchIn(text)
+    return buildSet {
+        if (has("""\bdub(?:bed)?\b|дубляж|дублирован|\|\s*d\b""")) add(Voice.DUB)
+        if (has("""\bmvo\b|многоголос""")) add(Voice.MULTI)
+        if (has("""\bdvo\b|двухголос""")) add(Voice.DUO)
+        if (has("""\b(?:avo|svo)\b|одноголос|авторский перевод""")) add(Voice.SOLO)
+        if (has("""\boriginal(?: audio)?\b|оригинальная дорожка""")) add(Voice.ORIGINAL)
+    }
+}
+
 data class Variant(
     val stream: Stream,
     val label: String,
@@ -32,6 +53,27 @@ data class Variant(
     val bytes: Long?,
     val sound: String? = null,
 ) {
+    val voices by lazy { voiceTags(label) }
+    val discovery by lazy {
+        when (stream) {
+            is Stream.Direct -> if (stream.url.isBlank()) 2 else 4
+            is Stream.Torrent -> {
+                val hasTrackers =
+                    stream.sources.any {
+                        it.startsWith("tracker:udp://") ||
+                            it.startsWith("tracker:https://") ||
+                            it.startsWith("udp://") ||
+                            it.startsWith("https://")
+                    }
+                when {
+                    (seeds ?: 0) >= 12 && hasTrackers -> 3
+                    (seeds ?: 0) >= 5 || (hasTrackers && (seeds ?: 0) >= 2) -> 2
+                    else -> 1
+                }
+            }
+            else -> 0
+        }
+    }
     val key: String by lazy {
         val value =
             if (stream is Stream.Torrent) stream.hash + ":" + stream.index else stream.toString()
@@ -44,15 +86,20 @@ private val pixels =
 private val count = Regex("""👤\s*(\d+)""")
 private val size = Regex("""(?i)(\d+(?:[.,]\d+)?)\s*(GB|MB|ГБ|МБ|GiB|MiB)\b""")
 
+// Only fixed patterns from assess() are ever put in this cache.
+private val compiled = java.util.concurrent.ConcurrentHashMap<String, Regex>()
+
+private fun fixed(pattern: String) = compiled.computeIfAbsent(pattern) { Regex(it) }
+
 fun assess(
     label: String,
     name: String = "",
-    stream: Stream = Stream.Demo(0),
+    stream: Stream = Stream.Direct(""),
     bytes: Long? = null,
 ): Variant {
     val raw = (name + " " + label).trim()
-    val text = raw.lowercase().replace(Regex("""[._-]+"""), " ")
-    fun has(pattern: String) = Regex(pattern).containsMatchIn(text)
+    val text = raw.lowercase().replace(fixed("""[._-]+"""), " ")
+    fun has(pattern: String) = fixed(pattern).containsMatchIn(text)
     val heights =
         pixels
             .findAll(raw)
@@ -73,12 +120,12 @@ fun assess(
     val dub = has("""\bdub(?:bed)?\b|дубляж|\|\s*d\b""")
     val lang =
         text.replace(
-            Regex(
+            fixed(
                 """(?:(?:russian|rus|ru|рус\p{L}*)\s*sub\p{L}*|(?:sub\p{L}*|суб\p{L}*)\s*[:/]?\s*(?:russian|rus|ru|рус\p{L}*|🇷🇺))"""
             ),
             "",
         )
-    val russian = Regex("""🇷🇺|\b(rus|ru|russian|русский|русская|рус)\b""").containsMatchIn(lang)
+    val russian = fixed("""🇷🇺|\b(rus|ru|russian|русский|русская|рус)\b""").containsMatchIn(lang)
     val hdr =
         when {
             has("""dolby vision|\bdv\b|dovi""") -> "DV"
@@ -162,6 +209,7 @@ fun List<Variant>.rank(device: Ability, ru: Boolean, manual: String? = null): Li
             }
             .thenByDescending { ru && it.audio == Audio.HINT }
             .thenBy { it.audio == Audio.OTHER && ru }
+            .thenByDescending { it.discovery }
             .thenByDescending { (it.height ?: 0) >= 1080 }
             .thenByDescending { it.cut in setOf(Cut.DIRECTOR, Cut.EXTENDED, Cut.TV) }
             .thenByDescending { it.height ?: 0 }
@@ -187,3 +235,92 @@ fun resumeAt(position: Long, oldDuration: Long, newDuration: Long): Long {
 }
 
 fun progressKey(t: Title, e: Episode?, cut: Cut) = t.key(e) + "/" + cut.name
+
+/** Group the source's claims. Media3 still has to identify the actual tracks. */
+data class Edition(val cut: Cut, val voice: Voice?, val russian: Boolean)
+
+data class PlaybackOption(val edition: Edition, val first: Variant)
+
+fun List<Variant>.editions(
+    device: Ability,
+    height: Int?,
+    preferRussian: Boolean,
+): List<PlaybackOption> {
+    val result = linkedMapOf<Edition, Variant>()
+    for (v in this) {
+        if (!device.supports(v) || v.conflict || (height != null && v.height != height)) continue
+        val ru = v.audio == Audio.HINT || v.audio == Audio.RU
+        val voices: List<Voice?> = if (v.voices.isEmpty()) listOf(null) else v.voices.toList()
+        for (voice in voices) {
+            val edition = Edition(v.cut, voice, ru && voice != Voice.ORIGINAL)
+            result.putIfAbsent(edition, v)
+        }
+    }
+    val choices = result.map { PlaybackOption(it.key, it.value) }
+    val hasRussian = choices.any { it.edition.russian }
+    return choices
+        .filter {
+            !preferRussian ||
+                !hasRussian ||
+                it.edition.russian ||
+                it.edition.voice == Voice.ORIGINAL
+        }
+        .sortedWith(
+            compareBy<PlaybackOption> { it.edition.voice?.ordinal ?: Int.MAX_VALUE }
+                .thenBy { it.edition.cut == Cut.FAN }
+                .thenBy { it.edition.cut != Cut.UNKNOWN }
+        )
+}
+
+private fun Variant.matchesPlayback(first: Variant, ability: Ability, voice: Voice?): Boolean {
+    if (
+        stream !is Stream.Torrent ||
+            first.stream !is Stream.Torrent ||
+            stream.hash.equals(first.stream.hash, true) ||
+            conflict ||
+            !ability.supports(this) ||
+            cut != first.cut
+    )
+        return false
+    val compatibleAudio = audio == first.audio || (first.audio == Audio.RU && audio == Audio.HINT)
+    return compatibleAudio && (if (voice == null) !first.dub || dub else voice in voices)
+}
+
+/** A file-backed movie has one video track. Other resolutions need a compatible file. */
+fun List<Variant>.qualityChoices(
+    first: Variant,
+    ability: Ability,
+    voice: Voice?,
+): Map<Int, Variant> {
+    val result = sortedMapOf<Int, Variant>(reverseOrder())
+    for (option in this) {
+        val height = option.height ?: continue
+        if (height != first.height && option.matchesPlayback(first, ability, voice))
+            result.putIfAbsent(height, option)
+    }
+    return result
+}
+
+/** A selected audio option or resolution is a constraint, not a particular server. */
+fun List<Variant>.startupChoices(
+    first: Variant,
+    ability: Ability,
+    pinned: Boolean,
+    voice: Voice? = null,
+    height: Int? = null,
+): List<Variant> {
+    if (pinned || first.stream !is Stream.Torrent) return listOf(first)
+    val others =
+        asSequence()
+            .filter {
+                it.matchesPlayback(first, ability, voice) && (height == null || it.height == height)
+            }
+            .sortedWith(
+                compareByDescending<Variant> { it.discovery }
+                    .thenByDescending { (it.height ?: 0) >= minOf(first.height ?: 720, 1080) }
+                    .thenByDescending { (it.seeds ?: 0) >= 20 }
+                    .thenByDescending { !ability.slow || (it.height ?: 0) <= 1080 }
+                    .thenByDescending { it.seeds ?: -1 }
+            )
+    return listOfNotNull(first, others.firstOrNull())
+}

@@ -5,10 +5,62 @@ import java.net.*
 import java.nio.ByteBuffer
 import kotlin.concurrent.thread
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.*
 import org.junit.Test
 
 class SwarmTest {
+    /** Optional interoperability check. Only accepts an explicit loopback port. */
+    @Test
+    fun independentLoopbackSeed() = runBlocking {
+        val localPort = System.getenv("CINEVIA_LOCAL_PORT")
+        org.junit.Assume.assumeTrue(!localPort.isNullOrBlank())
+        val port = requireNotNull(localPort).toInt()
+        val hash = requireNotNull(System.getenv("CINEVIA_LOCAL_HASH"))
+        val data = File("../app/src/androidTest/assets/fixtures/orbit0.mp4").readBytes()
+        Swarm(hash, emptyList()).use { swarm ->
+            val meta =
+                kotlinx.coroutines.withTimeout(10000) {
+                    swarm.local(InetSocketAddress("127.0.0.1", port))
+                }
+            PieceWindow(meta, swarm, 2 * meta.length).use { w ->
+                val file = meta.files.single()
+                assertEquals(data.size.toLong(), file.size)
+                for (pos in listOf(0, data.size - 128, 0, data.size / 2)) {
+                    val buffer = ByteArray(128)
+                    val read = w.read(file, pos.toLong(), buffer, 0, buffer.size)
+                    assertArrayEquals(data.copyOfRange(pos, pos + read), buffer.copyOf(read))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun stalledHandshakeIsCancellable() = runBlocking {
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+            server.soTimeout = 4000
+            val stopped = java.util.concurrent.CountDownLatch(1)
+            val seed =
+                thread(isDaemon = true) {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 4000
+                        val input = socket.getInputStream()
+                        while (input.read() != -1) {}
+                        stopped.countDown()
+                    }
+                }
+            Swarm("0".repeat(40), emptyList()).use { conn ->
+                val info =
+                    withTimeoutOrNull(900) {
+                        conn.local(server.localSocketAddress as InetSocketAddress)
+                    }
+                assertNull(info)
+            }
+            assertTrue(stopped.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            seed.join(1000)
+        }
+    }
+
     @Test
     fun loopbackPeerServesRandomReadsBeyondCache() = runBlocking {
         val width = 32768
@@ -80,12 +132,15 @@ class SwarmTest {
         val swarm = Swarm(info.sha1().hex(), emptyList())
         val metadata = swarm.local(server.localSocketAddress as InetSocketAddress)
         PieceWindow(metadata, swarm, 2 * width).use { cache ->
+            assertEquals(0L, cache.downloadedBytes)
             for (pos in listOf(0, 8 * width + 33, 9 * width, 20, 20)) {
                 val output = ByteArray(30)
                 assertEquals(30, cache.read(metadata.files.single(), pos.toLong(), output, 0, 30))
                 assertArrayEquals(data.copyOfRange(pos, pos + 30), output)
                 assertTrue(cache.resident <= 2 * width)
             }
+            // Three full pieces and a short tail. The second read at offset 20 is a RAM hit.
+            assertEquals(3L * width + 55, cache.downloadedBytes)
         }
         seed.join(1500)
         assertFalse(seed.isAlive)
@@ -102,7 +157,8 @@ class SwarmTest {
         ByteArray(last) { 7 }.sha1().copyInto(hashes, hashes.size - 20)
         val provider =
             object : PieceProvider {
-                override fun fetch(piece: Int, length: Int) = ByteArray(length) { 7 }
+                override fun fetch(piece: Int, length: Int, cancelled: () -> Boolean) =
+                    ByteArray(length) { 7 }
 
                 override fun interrupt() = Unit
 
