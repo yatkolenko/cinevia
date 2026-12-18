@@ -128,6 +128,133 @@ class CatalogTest {
     }
 
     @Test
+    fun russianSearchAndOptionalNames() = runBlocking {
+        MockWebServer().use { server ->
+            val base = server.url("/").toString().trimEnd('/')
+            val api = Catalog(base = base, wikidata = base + "/sparql")
+            fun reply(json: String) {
+                server.enqueue(MockResponse().setBody(json))
+            }
+            reply(
+                """{"metas":[{"id":"tt1234567","name":"The Coast","releaseInfo":"2011"},{"id":"tt1234568","name":"The Coast","releaseInfo":"2019"}]}"""
+            )
+            val hits = api.list(false, "Берег", true)
+            assertEquals(
+                "/catalog/movie/top/search=%D0%91%D0%B5%D1%80%D0%B5%D0%B3.json",
+                server.takeRequest().path,
+            )
+            reply(
+                """{"results":{"bindings":[{"imdb":{"value":"tt1234567"},"name":{"value":"Берег"}},{"imdb":{"value":"tt1234569"},"name":{"value":"Unrelated"}}]}}"""
+            )
+            api.translate(hits + Title("invalid", "Test", ""))
+            val query = server.takeRequest().requestUrl!!.queryParameter("query")!!
+            assertTrue(query.contains("tt1234567") && query.contains("tt1234568"))
+            assertFalse(query.contains("Берег") || query.contains("invalid"))
+            assertEquals(listOf("Берег", "The Coast"), hits.map { api.localized(it).name })
+            assertEquals("Other", api.localized(Title("tt1234569", "Other", "")).name)
+            reply(
+                """{"meta":{"id":"tt1234567","name":"The Coast","runtime":"100 min","genres":["Adventure","Unknown"]}}"""
+            )
+            val detail = api.details(hits.first(), true)
+            assertEquals("Берег", detail.name)
+            assertEquals("Приключения", detail.genre)
+            assertEquals("100 мин", detail.duration)
+            reply(
+                """{"meta":{"id":"tt1234567","name":"The Coast","runtime":"100 min","genres":["Adventure","Unknown"]}}"""
+            )
+            assertEquals("The Coast", api.details(hits.first(), false).name)
+            server.enqueue(MockResponse().setResponseCode(429))
+            api.translate(hits)
+            assertEquals("The Coast", api.localized(hits.last()).name)
+            api.translate(listOf(hits.first()))
+            assertEquals(5, server.requestCount)
+        }
+    }
+
+    @Test
+    fun releasesExcludeFutureAndUnknownDates() = runBlocking {
+        MockWebServer().use { server ->
+            val api = Catalog(base = server.url("/").toString().trimEnd('/'))
+            fun reply(rows: String) {
+                server.enqueue(MockResponse().setBody("""{"metas":[$rows]}"""))
+            }
+            val first =
+                """{"imdb_id":"tt1234568","name":"Rank 1","released":"2025-01-05T00:00:00Z"}"""
+            val second = """{"id":"tt1234567","name":"Rank 2","released":"2025-01-06"}"""
+            reply("""$first,{"id":"tt1234569","released":"2025-01-07"},{"id":"tt1234570"}""")
+            reply("""$second,$first,{"id":"tt1234571","released":"2024-02-31"}""")
+            val recent = api.releases(false, java.time.LocalDate.parse("2025-01-06"))
+            assertEquals(listOf("Rank 2", "Rank 1"), recent.map { it.name })
+            assertEquals(
+                setOf("/catalog/movie/year.json", "/catalog/movie/year/skip=50.json"),
+                setOf(server.takeRequest().path, server.takeRequest().path),
+            )
+        }
+    }
+
+    @Test
+    fun descriptionLanguageAndQuota() = runBlocking {
+        MockWebServer().use { server ->
+            val api = Catalog(translation = server.url("/translate").toString())
+            val t = Title("tt1234567", "Name", "1998", description = "Public synopsis.")
+            assertEquals(t.description, api.overview(t, false))
+            assertEquals("", api.summary(t, true))
+            server.enqueue(
+                MockResponse().setBody("""{"responseData":{"translatedText":"Описание фильма."}}""")
+            )
+            assertEquals("Описание фильма.", api.overview(t, true))
+            assertEquals("Описание фильма.", api.overview(t, true))
+            assertEquals(t.description, api.overview(t, false))
+            val url = server.takeRequest().requestUrl!!
+            assertEquals(setOf("q", "langpair"), url.queryParameterNames)
+            assertEquals(t.description, url.queryParameter("q"))
+            assertEquals("en|ru", url.queryParameter("langpair"))
+            assertEquals(
+                "Украденная картина",
+                api.overview(t.copy(id = "tt1234568", description = "Украденная картина"), true),
+            )
+            server.enqueue(
+                MockResponse().setBody("""{"quotaFinished":true,"responseStatus":429}""")
+            )
+            for (id in listOf("tt1234569", "tt1234570")) {
+                assertEquals(
+                    "Описание на русском пока недоступно",
+                    api.overview(t.copy(id = id), true),
+                )
+            }
+            assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test
+    fun episodesAreOrderedLocalizedAndReleased() = runBlocking {
+        MockWebServer().use { server ->
+            val api = Catalog(base = server.url("/").toString().trimEnd('/'))
+            val t = Title("tt1234567", "Name", "2001", series = true)
+            fun reply() =
+                server.enqueue(
+                    MockResponse()
+                        .setBody(
+                            """{"meta":{"id":"tt1234567","videos":[
+                {"season":2,"episode":1,"name":"Next"},
+                {"season":1,"episode":2,"name":"Finale","translations":{"ru":{"name":"Финал"}}},
+                {"season":1,"episode":2},{"season":0,"episode":1},
+                {"season":2,"episode":0},{"season":2,"episode":2,"firstAired":"2999-01-01"}
+            ]}}"""
+                        )
+                )
+            reply()
+            val ru = api.details(t, true)
+            assertEquals(3, ru.episodes.size)
+            assertEquals("Финал", ru.first()?.title)
+            assertEquals("Серия 1", ru.next(ru.first())?.title)
+            assertEquals(ru.first(), ru.previous(ru.episodes.last()))
+            reply()
+            assertEquals("Finale", api.details(t, false).first()?.title)
+        }
+    }
+
+    @Test
     fun statusAndTimeout() = runBlocking {
         MockWebServer().use { s ->
             val client =

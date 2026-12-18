@@ -9,14 +9,17 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.*
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import kotlinx.coroutines.delay
 import tv.cinevia.core.*
 
 @Composable
 fun Detail(vm: Cinema, t: Title) =
     with(vm) {
-        Backdrop(t, true)
+        Backdrop(t)
+        val seasonsFocus = remember { FocusRequester() }
         Column(
             Modifier.fillMaxSize()
                 .verticalScroll(rememberScrollState())
@@ -24,8 +27,9 @@ fun Detail(vm: Cinema, t: Title) =
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Label(
-                if (t.demo != null) tr("КОРОТКИЙ МЕТР", "SHORT FILM")
-                else if (t.id == Commons.id) "WIKIMEDIA COMMONS" else "CINEMETA  /  " + t.id,
+                if (t.id == Commons.id) "WIKIMEDIA COMMONS"
+                else if (t.series) episode?.label(ru) ?: tr("СЕРИАЛ", "SERIES")
+                else tr("ФИЛЬМ", "MOVIE"),
                 14,
                 Grass,
                 true,
@@ -34,7 +38,7 @@ fun Detail(vm: Cinema, t: Title) =
                 horizontalArrangement = Arrangement.spacedBy(22.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (t.demo == null && t.poster != null)
+                if (t.poster != null)
                     Cover(t, false, Modifier.size(116.dp, 176.dp).clip(RoundedCornerShape(10.dp)))
                 Column(Modifier.width(520.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Label(t.name, 35, White, true, 2)
@@ -43,6 +47,7 @@ fun Detail(vm: Cinema, t: Title) =
                                 t.year,
                                 t.genre,
                                 t.duration,
+                                t.kpLabel(ru),
                                 if (t.rating.isEmpty()) "" else "IMDb " + t.rating,
                             )
                             .filter { it.isNotBlank() }
@@ -52,11 +57,10 @@ fun Detail(vm: Cinema, t: Title) =
                         false,
                         2,
                     )
-                    Label(t.description, 16, White, false, 5)
+                    Label(detailSummary, 16, White, false, if (t.series) 3 else 5)
                 }
             }
-            val mark =
-                last(t)?.takeIf { it.number == episode?.number && it.season == episode?.season }
+            val mark = progressFor(t, episode)?.takeIf { it.position > 0 }
             if (mark != null)
                 Label(
                     cutName(Cut.valueOf(mark.cut)) +
@@ -70,12 +74,16 @@ fun Detail(vm: Cinema, t: Title) =
             Row(horizontalArrangement = Arrangement.spacedBy(11.dp)) {
                 Action(
                     if (mark == null) tr("Смотреть", "Play") else tr("Продолжить", "Resume"),
+                    modifier =
+                        Modifier.focusProperties {
+                            if (t.episodes.isNotEmpty()) down = seasonsFocus
+                        },
                     icon = Icons.Default.PlayArrow,
-                    first = true,
+                    first = partFocus == null,
                 ) {
                     versions(true)
                 }
-                Action(tr("Версии", "Versions")) { versions(false) }
+                Action(tr("Озвучка и качество", "Audio & quality")) { versions(false) }
                 Action(
                     if (favorite(t)) tr("В избранном", "Saved") else tr("В избранное", "Favorite"),
                     icon = Icons.Default.Favorite,
@@ -85,38 +93,98 @@ fun Detail(vm: Cinema, t: Title) =
                 }
             }
             if (t.series) {
-                val seasons = t.episodes.map { it.season }.distinct()
-                if (seasons.isEmpty())
-                    Label(tr("Нет данных о сериях", "No episode data"), 16, Quiet)
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    for (s in seasons) Action(
-                        if (s == 0) tr("Спецвыпуски", "Specials") else tr("Сезон ", "Season ") + s,
-                        selected = episode?.season == s,
-                    ) {
-                        episode = t.episodes.first { it.season == s }
+                val seasons =
+                    remember(t.episodes) {
+                        t.episodes
+                            .filter { it.number > 0 }
+                            .groupBy { it.season }
+                            .toSortedMap()
+                            .toList()
+                            .sortedBy { it.first == 0 }
                     }
-                }
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    t.episodes
-                        .filter { it.season == episode?.season }
-                        .forEach { e ->
+                if (seasons.isEmpty())
+                    Label(tr("Нет вышедших серий", "No released episodes"), 16, Quiet)
+                else {
+                    val seasonIndex =
+                        seasons.indexOfFirst { it.first == episode?.season }.coerceAtLeast(0)
+                    val seasonState =
+                        rememberLazyListState(initialFirstVisibleItemIndex = seasonIndex)
+                    val seasonEpisodes = seasons[seasonIndex].second
+                    val marks =
+                        remember(t.id, history) {
+                            history
+                                .filter { it.titleId == t.id }
+                                .distinctBy { it.season to it.number }
+                                .associateBy { it.season to it.number }
+                        }
+                    LazyRow(
+                        modifier = Modifier.focusRequester(seasonsFocus).focusGroup(),
+                        state = seasonState,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(seasons, key = { it.first }) { (season, entries) ->
                             Action(
-                                e.code + "  " + e.title,
-                                Modifier.widthIn(max = 270.dp),
-                                selected = episode == e,
+                                if (season == 0) tr("Спецвыпуски", "Specials")
+                                else tr("Сезон ", "Season ") + season,
+                                selected = episode?.season == season,
                             ) {
-                                episode = e
-                                versions(false)
+                                if (episode?.season != season) {
+                                    val last =
+                                        history.firstOrNull {
+                                            it.titleId == t.id && it.season == season
+                                        }
+                                    episode =
+                                        entries.firstOrNull { it.number == last?.number }
+                                            ?: entries.first()
+                                }
                             }
                         }
+                    }
+                    key(episode?.season) {
+                        val episodeState =
+                            rememberLazyListState(
+                                initialFirstVisibleItemIndex =
+                                    seasonEpisodes.indexOf(episode).coerceAtLeast(0)
+                            )
+                        LazyRow(
+                            state = episodeState,
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        ) {
+                            items(seasonEpisodes, key = { it.suffix }) { e ->
+                                val progress = marks[e.season to e.number]
+                                val status =
+                                    when {
+                                        progress == null -> ""
+                                        progress.position <= 0 -> "  ✓"
+                                        else -> "  ·  " + clock(progress.position)
+                                    }
+                                val name =
+                                    if (
+                                        e.title.isBlank() ||
+                                            e.season == 0 && e.title == "Серия ${e.number}"
+                                    )
+                                        e.label(ru, includeSeason = false)
+                                    else e.title
+                                Action(
+                                    name + status,
+                                    Modifier.widthIn(max = 230.dp),
+                                    selected = e == episode,
+                                ) {
+                                    episode = e
+                                    versions(true)
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            if (!t.series && related.isNotEmpty())
+                Shelf(vm, "parts", tr("Другие части", "Other movies in this series"), related)
+            if (history.latestFor(t)?.let(::onHome) == true)
+                Action(tr("Убрать с главной", "Remove from Home")) {
+                    hideContinue(t)
+                    back()
+                }
         }
     }
 
@@ -130,149 +198,103 @@ fun Cinema.cutName(c: Cut) =
         Cut.UNKNOWN -> tr("Версия не указана", "Unspecified cut")
     }
 
-fun Cinema.describe(v: Variant): String {
-    val fields =
-        listOfNotNull(
-            if (v.stream is Stream.Demo && v.cut == Cut.UNKNOWN) tr("Оригинал", "Original")
-            else cutName(v.cut),
-            if (v.stream is Stream.Demo && v.cut != Cut.UNKNOWN)
-                if (v.cut == Cut.EXTENDED) "0:36" else "0:20"
-            else null,
-            v.height?.let { if (it == 2160) "4K" else it.toString() + "p" },
-            if (v.conflict) tr("разрешение спорное", "conflicting resolution") else null,
-            v.hdr,
-            v.codec,
-            if (v.stream is Stream.Demo) tr("Тестовый звук RU / EN", "Test audio RU / EN")
-            else
-                when (v.audio) {
-                    Audio.RU -> tr("Русский подтверждён", "Russian verified")
-                    Audio.HINT ->
-                        if (v.dub) tr("Дубляж RU заявлен", "RU dub claimed")
-                        else tr("Есть метка RU", "RU label")
-                    Audio.OTHER -> tr("Выбран другой язык", "Different audio selected")
-                    Audio.UNKNOWN -> tr("Язык не проверен", "Audio unverified")
-                },
-            v.bytes?.let { "%.1f GiB".format(it / 1073741824.0) },
-            v.seeds?.let { tr("Раздают ", "Seeds ") + it },
-            when (v.stream) {
-                is Stream.External -> tr("Внешняя ссылка", "External link")
-                is Stream.Torrent -> "P2P"
-                is Stream.Direct -> "HTTPS"
-                else -> null
-            },
-        )
-    return fields.joinToString("  ·  ")
+fun Cinema.voiceLabel(v: Voice) =
+    when (v) {
+        Voice.DUB -> tr("Дубляж", "Dub")
+        Voice.MULTI -> tr("Многоголосая", "Multi-voice")
+        Voice.DUO -> tr("Двухголосая", "Two voices")
+        Voice.SOLO -> tr("Одноголосая", "Single voice")
+        Voice.ORIGINAL -> tr("Оригинал", "Original")
+    }
+
+fun Cinema.editionLabel(e: Edition): String {
+    val voice =
+        e.voice?.let(::voiceLabel)
+            ?: if (e.russian) tr("Русская дорожка", "Russian audio")
+            else tr("Звук из файла", "File audio")
+    val suffix =
+        when (e.cut) {
+            Cut.UNKNOWN -> ""
+            Cut.DIRECTOR -> tr(" (режиссёрская версия)", " (director’s cut)")
+            Cut.EXTENDED -> tr(" (расширенная версия)", " (extended edition)")
+            Cut.THEATRICAL -> tr(" (прокатная версия)", " (theatrical cut)")
+            Cut.FAN -> tr(" (фанатский монтаж)", " (fan edit)")
+            Cut.TV -> tr(" (расширенная ТВ-версия)", " (extended TV cut)")
+        }
+    return voice + suffix + if (e.russian && e.voice != null && audio != "ru") " · RU" else ""
 }
 
 @Composable
 fun Versions(vm: Cinema) =
     with(vm) {
-        var expanded by remember { mutableStateOf<String?>(null) }
+        var resolution by remember(variants) { mutableStateOf<Int?>(null) }
+        val heights =
+            remember(variants, ability) {
+                variants
+                    .filter { ability.supports(it) && !it.conflict }
+                    .mapNotNull { it.height }
+                    .distinct()
+                    .sortedDescending()
+            }
+        val options =
+            remember(variants, ability, resolution, audio) {
+                variants.editions(ability, resolution, audio == "ru")
+            }
+        val listState = rememberLazyListState()
+        LaunchedEffect(resolution) { listState.scrollToItem(0) }
         Column(
-            Modifier.fillMaxSize().padding(horizontal = 48.dp, vertical = 32.dp),
+            Modifier.fillMaxSize().padding(horizontal = 48.dp, vertical = 30.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Label(title?.name.orEmpty() + "   " + episode?.code.orEmpty(), 26, White, true)
-            Label(tr("Версии", "Versions") + "   /   " + variants.size, 18, Grass, true)
+            Label(
+                title?.name.orEmpty() + episode?.let { "   ·   " + it.label(ru) }.orEmpty(),
+                26,
+                White,
+                true,
+                2,
+            )
             if (issue.isNotBlank()) Label(issue, 15, Grass, false, 2)
-            if (variants.isEmpty())
-                Label(
-                    tr("Источник не вернул вариантов", "This source returned no streams"),
-                    17,
-                    Quiet,
-                )
-            else if (title?.demo != null)
-                Label(
-                    tr(
-                        "В ролике две тональные дорожки с метками RU и EN. Позиция сохраняется для каждого монтажа.",
-                        "Two test tones are labelled RU and EN. Each cut has its own resume point.",
-                    ),
-                    15,
-                    Quiet,
-                    false,
-                    2,
-                )
-            else
-                Label(
-                    tr(
-                        "Монтаж и перевод указаны источником. Плеер проверит дорожки.",
-                        "Cut and translation come from the source. Playback verifies the tracks.",
-                    ),
-                    15,
-                    Quiet,
-                )
-            if (title?.demo == null && title?.id != Commons.id)
-                Action(tr("Сменить источник", "Change source"), first = variants.isEmpty()) {
-                    go(Page.SETTINGS)
+            if (options.isEmpty()) {
+                if (issue.isBlank())
+                    Label(
+                        tr(
+                            "Нет совместимых вариантов для этого устройства",
+                            "No compatible video for this device",
+                        ),
+                        17,
+                        Quiet,
+                    )
+                Action(tr("Повторить", "Retry"), first = true) { versions(false) }
+                Action(tr("Настройки", "Settings")) { go(Page.SETTINGS) }
+            } else {
+                val quality =
+                    resolution?.let { if (it == 2160) "4K" else it.toString() + "p" }
+                        ?: tr("Авто", "Auto")
+                if (heights.isNotEmpty()) {
+                    Action(tr("Качество · ", "Quality · ") + quality, first = true) {
+                        resolution =
+                            heights.getOrNull((resolution?.let { heights.indexOf(it) } ?: -1) + 1)
+                    }
                 }
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                itemsIndexed(variants, key = { _, v -> v.key }) { i, v ->
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                Label(tr("Озвучка", "Audio"), 20, White, true)
+                Label(
+                    tr(
+                        "Нажмите ОК для просмотра. Дорожки в плеере — ОК → Звук.",
+                        "Press OK to play. For audio tracks use OK → Audio.",
+                    ),
+                    15,
+                    Quiet,
+                )
+                LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    itemsIndexed(options, key = { _, opt -> opt.edition.toString() }) { index, opt
+                        ->
+                        Action(
+                            editionLabel(opt.edition),
+                            Modifier.fillMaxWidth(),
+                            icon = Icons.Default.PlayArrow,
+                            first = heights.isEmpty() && index == 0,
                         ) {
-                            val prefix =
-                                when {
-                                    v.key == pinned -> "★  "
-                                    !ability.supports(v) -> "!  "
-                                    i == 0 && !v.conflict && v.cut != Cut.FAN -> "▶  "
-                                    else -> ""
-                                }
-                            Action(prefix + describe(v), Modifier.weight(1f), first = i == 0) {
-                                choose(v, true)
-                            }
-                            Action(tr("Ещё", "Info")) {
-                                expanded = if (expanded == v.key) null else v.key
-                            }
-                        }
-                        if (expanded == v.key) {
-                            Label(v.label, 15, Quiet, false, 6)
-                            Label(
-                                when {
-                                    v.key == pinned -> tr("Ваш выбор", "Pinned by you")
-                                    !ability.supports(v) ->
-                                        tr(
-                                            "Возможна несовместимость или нет раздающих",
-                                            "May not be supported or has no seeds",
-                                        )
-                                    v.stream is Stream.Demo ->
-                                        tr(
-                                            "Локальная анимация. Две тональные дорожки RU и EN.",
-                                            "Local animation. Two test tones labelled RU and EN.",
-                                        )
-                                    v.conflict ->
-                                        tr(
-                                            "Разрешения в названии и описании не совпадают.",
-                                            "The title and description disagree on resolution.",
-                                        )
-                                    v.audio == Audio.RU && audio == "ru" ->
-                                        tr(
-                                            "При прошлом просмотре плеер выбрал русскую дорожку.",
-                                            "Russian audio was selected on the last play.",
-                                        )
-                                    ability.slow ->
-                                        tr(
-                                            "При слабой сети предпочтительнее файлы до 1080p и 8 ГиБ.",
-                                            "Slow network. Preference for up to 1080p and 8 GiB.",
-                                        )
-                                    v.cut in listOf(Cut.DIRECTOR, Cut.EXTENDED, Cut.TV) &&
-                                        (v.height ?: 0) >= 1080 ->
-                                        tr(
-                                            "Источник указал особый монтаж в Full HD или выше.",
-                                            "The source reports an alternate cut in Full HD or higher.",
-                                        )
-                                    else ->
-                                        tr(
-                                            "Заявленные параметры совместимы с устройством.",
-                                            "No known conflict with device capabilities.",
-                                        )
-                                },
-                                15,
-                                Grass,
-                                false,
-                                2,
-                            )
+                            choose(opt.first, true, opt.edition.voice, resolution)
                         }
                     }
                 }
@@ -283,7 +305,8 @@ fun Versions(vm: Cinema) =
 @Composable
 fun Settings(vm: Cinema) =
     with(vm) {
-        var url by remember { mutableStateOf(address) }
+        var url by remember { mutableStateOf("") }
+        var expanded by remember { mutableStateOf(false) }
         Column(
             Modifier.fillMaxSize()
                 .verticalScroll(rememberScrollState())
@@ -306,64 +329,105 @@ fun Settings(vm: Cinema) =
                     set("slow", if (slow) "0" else "1")
                 }
             }
-            Label(tr("Каталог", "Catalog"), 19, White, true)
+            Label(tr("Воспроизведение", "Playback"), 21, White, true)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Action(tr("Встроенные ролики", "Offline shorts"), selected = !online) {
-                    set("online", "0")
-                    reload()
+                Action(
+                    if (stereo) tr("Вывод звука  ·  Стерео PCM", "Audio output  ·  Stereo PCM")
+                    else tr("Вывод звука  ·  Системный", "Audio output  ·  System")
+                ) {
+                    set("output", if (stereo) "device" else "pcm")
                 }
-                Action("Cinemeta", selected = online) {
-                    set("online", "1")
-                    reload()
+                val size = bufferGiB
+                Action(
+                    tr("Буфер P2P  ·  ", "P2P buffer  ·  ") +
+                        if (size == 0) tr("Только память", "Memory only")
+                        else tr("до $size ГиБ", "up to $size GiB")
+                ) {
+                    set(
+                        "pauseGiB",
+                        when (size) {
+                            8 -> "2"
+                            2 -> "0"
+                            else -> "8"
+                        },
+                    )
                 }
             }
-            Action(
-                tr(
-                    "Смотреть онлайн  ·  Ночь перед Рождеством  ·  Wikimedia Commons",
-                    "Play online  ·  The Night Before Christmas  ·  Wikimedia Commons",
+            if (bufferGiB > 0)
+                Label(
+                    tr(
+                        "Видео загружается заранее при просмотре и на паузе. При выходе из плеера кеш удаляется.",
+                        "Video loads ahead while playing and paused. Leaving the player clears this cache.",
+                    ),
+                    14,
+                    Quiet,
+                    lines = 2,
                 )
-            ) {
-                details(Commons.title(ru), choose = true)
-            }
-            Label(tr("Источник видео", "Video source"), 19, White, true)
             Label(
-                tr(
-                    "Укажите HTTPS-адрес дополнения Stremio. Поиск передаёт запрос в Cinemeta, выбор версии отправляет ID источнику.",
-                    "Use a Stremio add-on HTTPS address. Cinemeta receives search terms. The source receives the selected ID.",
-                ),
-                15,
+                tr("Видео  ·  ", "Video  ·  ") +
+                    (address.toUri().host ?: tr("источник недоступен", "unavailable")),
+                16,
                 Quiet,
-                false,
-                2,
             )
-            Field(
-                url,
-                "https://…/manifest.json",
-                false,
-                Modifier.fillMaxWidth(),
-                { url = it.take(2048) },
-            ) {
-                source(url)
-            }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Action(tr("Сохранить и включить", "Save and enable")) { source(url) }
-                if (address.isNotEmpty())
-                    Action(tr("Удалить источники", "Clear sources")) {
-                        set("source", "")
-                        set("others", "")
-                        set("online", "0")
-                        url = ""
-                        reload()
-                    }
-                if (get("p2p") == "yes")
+                Action(
+                    if (expanded) tr("Скрыть источники", "Hide sources")
+                    else tr("Сменить источник", "Change source")
+                ) {
+                    expanded = !expanded
+                }
+                if (get("p2p") == "internet")
                     Action(tr("Сбросить согласие P2P", "Reset P2P consent")) { set("p2p", "") }
             }
-            if (warning.isNotBlank()) Label(warning, 15, Grass, false, 2)
-            sources.forEachIndexed { i, s ->
-                Action((i + 1).toString() + "  ·  " + s.toUri().host, selected = s == address) {
-                    source(s)
+            if (expanded) {
+                (sources + BuildConfig.VIDEO_SOURCE).distinct().forEach { s ->
+                    Action(
+                        (s.toUri().host ?: "") +
+                            if (s == BuildConfig.VIDEO_SOURCE) tr("  ·  основной", "  ·  default")
+                            else "",
+                        selected = s == address,
+                    ) {
+                        source(s)
+                    }
                 }
+                Label(
+                    tr(
+                        "Другой источник  ·  HTTPS-адрес дополнения Stremio",
+                        "Another source  ·  HTTPS address of a Stremio add-on",
+                    ),
+                    16,
+                    Quiet,
+                )
+                Field(
+                    url,
+                    "https://…/manifest.json",
+                    false,
+                    Modifier.fillMaxWidth(),
+                    { url = it.take(2048) },
+                ) {
+                    source(url)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Action(tr("Подключить", "Connect")) { source(url) }
+                    if (sources.any { it != BuildConfig.VIDEO_SOURCE })
+                        Action(tr("Сбросить источники", "Reset sources")) {
+                            set("source", "")
+                            set("others", "")
+                            url = ""
+                        }
+                }
+                if (warning.isNotBlank()) Label(warning, 15, Grass, false, 2)
             }
+            Label(
+                tr(
+                    "Поиск  ·  Cinemeta. Топы  ·  MDBList и JustWatch. Названия и другие части  ·  Wikidata. Для перевода MyMemory получает опубликованное описание фильма. Источник видео получает ID при запросе версий.",
+                    "Search  ·  Cinemeta. Charts  ·  MDBList and JustWatch. Names and related films  ·  Wikidata. MyMemory receives public summaries for Russian translation. The video source receives the ID when you request streams.",
+                ),
+                14,
+                Quiet,
+                false,
+                4,
+            )
         }
     }
 
@@ -379,8 +443,8 @@ fun Message(vm: Cinema) =
                     Label(tr("Обмен данными P2P", "Peer-to-peer transfer"), 28, White, true)
                     Label(
                         tr(
-                            "Пиры и узлы поиска увидят ваш IP-адрес и идентификатор раздачи. Плеер запрашивает части файла у других участников. Раздача после остановки не ведётся. Используйте только разрешённые материалы.",
-                            "Peers and discovery services see your IP address and torrent ID. The player requests file pieces from other peers. There is no background seeding. Use only authorized media.",
+                            "Участники P2P и трекеры увидят ваш внешний IP и идентификатор раздачи. При медленном запуске Cinevia может проверять две раздачи сразу. При просмотре и на паузе видео может загружаться во временный кеш. Согласие действует до сброса в настройках. Используйте только разрешённые материалы.",
+                            "Internet peers and trackers can see your public IP and torrent ID. If startup is slow, Cinevia can check two torrents at once. Video may load ahead into temporary storage while playing and paused. Consent is saved until reset in Settings. Use only authorized media.",
                         ),
                         18,
                         Quiet,
@@ -395,31 +459,36 @@ fun Message(vm: Cinema) =
                     files.forEachIndexed { i, f -> Action(f.path, first = i == 0) { file(f) } }
                 }
                 Page.ERROR -> {
-                    Label(issue, 23, White, true, 4)
-                    val old = selected
-                    val backup =
-                        variants.firstOrNull {
-                            old != null &&
-                                it.key != old.key &&
-                                old.cut == it.cut &&
-                                it.audio == old.audio &&
-                                ability.supports(it)
-                        }
-                    Action(tr("Повторить", "Retry"), first = true) {
-                        if (old != null) choose(old, false)
-                        else title?.let { details(it, choose = true) }
-                    }
-                    if (backup != null)
-                        Action(tr("Резерв  ·  ", "Fallback  ·  ") + describe(backup)) {
-                            choose(backup, true)
-                        }
+                    Label(issue, 21, White, true, 6)
+                    Action(tr("Повторить", "Retry"), first = true) { retry() }
                     if (variants.isNotEmpty())
-                        Action(tr("Все версии", "All versions")) { page = Page.VERSIONS }
-                    Action(tr("Настройки источника", "Source settings")) { go(Page.SETTINGS) }
+                        Action(tr("Озвучка и качество", "Audio & quality")) { page = Page.VERSIONS }
+                    Action(tr("Назад", "Back")) { back() }
                 }
                 else -> {
-                    Label(tr("Подключаемся…", "Connecting…"), 24, White, true)
-                    Action(tr("Отмена", "Cancel"), first = true) { back() }
+                    var seconds by remember(attempt) { mutableIntStateOf(0) }
+                    LaunchedEffect(attempt) {
+                        while (true) {
+                            delay(1000)
+                            seconds++
+                        }
+                    }
+                    title?.let { Label(it.name, 28, White, true, 2) }
+                    Label(phase + "  ·  " + seconds + tr(" с", " s"), 20, Grass, true)
+                    if (attempt > 1)
+                        Label(
+                            tr("Проверяем запасной вариант", "Checking another option") +
+                                " · $attempt/$attempts",
+                            16,
+                            Quiet,
+                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (attempt > 0 && variants.isNotEmpty())
+                            Action(tr("Озвучка и качество", "Audio & quality"), first = true) {
+                                showVersions()
+                            }
+                        Action(tr("Отмена", "Cancel"), first = attempt == 0) { back() }
+                    }
                 }
             }
         }
