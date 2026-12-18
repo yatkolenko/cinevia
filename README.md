@@ -51,3 +51,9 @@ The app keeps history, favorites, preferences and add-on settings locally. Onlin
 Run the checks in [the build guide](docs/build.md). [Contributing](CONTRIBUTING.md) and [third-party notices](NOTICE.md) cover test fixtures, dependencies and attribution.
 
 Maintained by Dmytro Yatkolenko.
+
+[Release history](CHANGELOG.md) · [Community guidelines](CODE_OF_CONDUCT.md)
+
+## License
+
+You can build and run the official project for personal, noncommercial use free of charge. To suggest a change, submit a pull request from your fork. Independent redistribution and commercial use require separate permission. Contact [Dmytro Yatkolenko](https://github.com/yatkolenko) for a written commercial agreement before using the project to earn revenue. See the [full terms](LICENSE). Third-party licenses still apply.

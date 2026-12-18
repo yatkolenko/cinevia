@@ -5,14 +5,18 @@ on:
 permissions:
   contents: read
 jobs:
-  sign:
+  build:
     runs-on: ubuntu-latest
-    environment: release
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Require an official version on the main branch
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -22,9 +26,25 @@ jobs:
           cache-disabled: true
           validate-wrappers: true
       - run: |
-          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           ./gradlew --no-daemon spotlessCheck :core:test :app:lintRelease :app:assembleRelease
           test "v$(jq -r '.elements[0].versionName' app/build/outputs/apk/release/output-metadata.json)" = "$GITHUB_REF_NAME"
+      - run: python3 scripts/check_apk.py app/build/outputs/apk/release/app-release-unsigned.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions: {}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned
       - name: Sign and validate
         env:
           STORE_B64: ${{ secrets.STORE_B64 }}
@@ -39,15 +59,15 @@ jobs:
           trap 'rm -f "$key"' EXIT
           printf %s "${STORE_B64:?}" | base64 --decode > "$key"
           apk="cinevia-$GITHUB_REF_NAME.apk"
-          "$tools/apksigner" sign --ks "$key" --ks-key-alias "${SIGN_ALIAS:?}" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out "$apk" app/build/outputs/apk/release/app-release-unsigned.apk
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias "${SIGN_ALIAS:?}" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out "$apk" app-release-unsigned.apk
           actual=$("$tools/apksigner" verify --print-certs "$apk" | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}')
           test "$actual" = "${CERT_SHA256:?}"
           "$tools/zipalign" -c -P 16 4 "$apk"
-          python3 scripts/check_apk.py "$apk"
           sha256sum "$apk" > "$apk.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed
+          retention-days: 1
           path: |
             cinevia-*.apk
             cinevia-*.apk.sha256
