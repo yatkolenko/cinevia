@@ -4,7 +4,7 @@ plugins {
     kotlin("jvm") version "2.2.21" apply false
     id("org.jetbrains.kotlin.plugin.compose") version "2.2.21" apply false
     id("com.google.devtools.ksp") version "2.2.21-2.0.4" apply false
-    id("com.diffplug.spotless") version "7.2.1"
+    id("com.diffplug.spotless") version "8.12.0"
 }
 
 spotless {
