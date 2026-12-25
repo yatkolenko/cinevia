@@ -10,8 +10,8 @@ java {
 dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    compileOnly("org.json:json:20250517")
-    testImplementation("org.json:json:20250517")
+    compileOnly("org.json:json:20261213")
+    testImplementation("org.json:json:20261213")
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
