@@ -8,7 +8,7 @@ java {
 }
 
 dependencies {
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     compileOnly("org.json:json:20250517")
     testImplementation("org.json:json:20250517")
